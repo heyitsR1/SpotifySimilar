@@ -1,0 +1,442 @@
+# Spotify Valence Analysis — Step-by-step Project Plan
+
+> **Goal:** produce a reproducible Jupyter-driven analysis and a Streamlit web app that explores **how `valence` (musical positiveness)** relates to Spotify audio features and, as a bonus, recommends similar songs using audio features.
+
+---
+
+## 0) Quick summary (TL;DR)
+
+* Use the **`ultimate-spotify-tracks-db`** dataset (you provided) with ~232k tracks across 26 genres.
+* Do EDA focused on **valence vs other audio features**, per-genre comparisons, and a simple **nearest-neighbors recommender** based on standardized audio features.
+* Work flow: **Jupyter Notebook(s) → scripts (src/) → Streamlit app (`streamlit_app.py`) → deploy (Streamlit Cloud / Share)**.
+
+---
+
+## 1) What to watch out for (ruthless mentor notes)
+
+* **Valence is not "happiness" in the human sense.** It's a Spotify-engineered score (0–1) that *approximates* musical positivity. Do not overclaim causality.
+* **Popularity is confounded.** Playlist placement, artist fame, release recency, and label marketing drive popularity; audio features alone will explain *very little* of popularity variance. If you claim otherwise, it'll be trash. Prove it with effect sizes and hold-out tests.
+* **Genre labels can be noisy or multi-valued.** Decide on a rule: primary genre only, or explode multi-genre entries. Document your choice.
+* **Data leakage risk:** If you build predictive models, make sure there's no leakage from future metadata (e.g., popularity measured after release) or duplicate entries.
+* **Memory & deployment limits:** 232k rows is OK for analysis but might be heavy for a free Streamlit instance. Precompute / sample / use efficient formats (Parquet / Feather) and pre-build nearest-neighbor indices.
+
+---
+
+## 2) Resources (place these in your repo `README.md`)
+
+* Dataset: `https://www.kaggle.com/datasets/zaheenhamidani/ultimate-spotify-tracks-db`
+* Spotify audio-features doc: `https://developer.spotify.com/documentation/web-api/reference/tracks/get-audio-features/`
+* Acknowledgement: code inspiration: `https://github.com/tgel0/spotify-data`
+
+---
+
+## 3) Project structure (recommended)
+
+```
+spotify-valence-analysis/
+├─ data/
+│  ├─ raw/                      # downloaded CSV from Kaggle
+│  ├─ processed/                # parquet/feather with cleaned subset(s)
+│  └─ sample/                   # small sample (for quick dev)
+├─ notebooks/
+│  ├─ 01_data_ingest_and_clean.ipynb
+│  ├─ 02_eda_valence.ipynb
+│  ├─ 03_modeling_valence.ipynb
+│  └─ 04_recommendation_dev.ipynb
+├─ src/
+│  ├─ data_utils.py             # read, clean, save helper functions
+│  ├─ viz.py                    # plotting helpers (radar, heatmap wrappers)
+│  ├─ modeling.py               # training/predicting utilities
+│  └─ recommend.py              # nearest neighbor index builder + query
+├─ streamlit_app.py
+├─ requirements.txt
+├─ README.md
+└─ .gitignore
+```
+
+---
+
+## 4) Environment & dependencies
+
+* **Python**: 3.9 or 3.10+ recommended.
+* Create venv or use conda. Example using `venv`:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate   # macOS / linux
+.\.venv\Scripts\activate  # windows
+pip install --upgrade pip
+```
+
+* Minimal `requirements.txt` (start with these):
+
+```
+pandas
+numpy
+matplotlib
+seaborn
+plotly
+scikit-learn
+scipy
+statsmodels
+streamlit
+joblib
+umap-learn    # optional: for visualization/clustering
+annoy          # optional: fast ANN for recommendation
+pyarrow        # for parquet
+```
+
+* Optional (for interpretation): `shap`, `pingouin` (for partial correlations), `tqdm`.
+
+---
+
+## 5) Data ingestion & quick checks (notebook: `01_data_ingest_and_clean.ipynb`)
+
+**Goal:** read CSV, inspect columns, and save a cleaned Parquet copy for fast re-loads.
+
+### 5.1 Read CSV safely
+
+```python
+import pandas as pd
+cols_to_keep = [
+    'track_id', 'track_name', 'artist_name', 'genre', 'release_date', 'popularity',
+    'danceability','energy','key','loudness','mode','speechiness','acousticness',
+    'instrumentalness','liveness','valence','tempo','duration_ms','time_signature'
+]
+# adjust path
+df = pd.read_csv('data/raw/spotify_tracks.csv', usecols=cols_to_keep)
+```
+
+* If memory is tight, read in chunks; else proceed.
+
+### 5.2 Initial checks
+
+```python
+df.shape
+df.info()
+df.isna().sum()
+```
+
+* Check `genre` value counts: `df['genre'].value_counts().head(30)`
+
+### 5.3 Normalize and clean columns
+
+```python
+# trim whitespace
+df['genre'] = df['genre'].astype(str).str.strip()
+# parse date
+df['release_date'] = pd.to_datetime(df['release_date'], errors='coerce')
+# drop exact duplicate track_id
+df = df.drop_duplicates(subset=['track_id'])
+# filter unrealistic durations
+df = df[df['duration_ms'] > 1000]
+```
+
+### 5.4 Deal with multi-genre entries (decide one approach)
+
+Options:
+
+* **Primary only**: if `genre` has commas, take the first token: `df['genre'] = df['genre'].str.split(',').str[0]`.
+* **Explode**: create one row per genre token (more complex for per-genre stats).
+
+Pick one and document it.
+
+### 5.5 Save processed data
+
+```python
+df.to_parquet('data/processed/spotify_clean.parquet', index=False)
+```
+
+Save a **sample** too for fast dev: `df.sample(10000).to_parquet('data/sample/sample_10k.parquet')`.
+
+---
+
+## 6) Exploratory Data Analysis (notebook: `02_eda_valence.ipynb`)
+
+**Goal:** thoroughly examine distributions, correlations and genre-level differences.
+
+### 6.1 Single-variable checks
+
+* Histograms and KDE for `valence`, `energy`, `tempo`, `loudness`, `danceability`.
+* Check skewness and consider transforms (e.g., `loudness` is negative dB; you might want to `-loudness` or scale appropriately).
+
+```python
+import seaborn as sns
+import matplotlib.pyplot as plt
+sns.histplot(df['valence'], kde=True)
+```
+
+### 6.2 Bivariate plots (targeted)
+
+* **Valence vs Energy**: scatter + regression line
+
+```python
+sns.regplot(data=df.sample(20000), x='energy', y='valence', scatter_kws={'s':8, 'alpha':0.3})
+```
+
+* **Valence vs Loudness**: scatter + hexbin for dense areas
+* **Valence vs Tempo**
+
+### 6.3 Correlation matrix (whole dataset)
+
+* Use both Pearson and Spearman (valence might be non-linearly related)
+
+```python
+num_cols = ['danceability','energy','loudness','speechiness','acousticness',
+            'instrumentalness','liveness','valence','tempo','duration_ms','popularity']
+corr = df[num_cols].corr(method='pearson')
+sns.heatmap(corr, annot=True, fmt='.2f')
+```
+
+* Save both Pearson and Spearman matrices as PNGs.
+
+### 6.4 Per-genre analysis
+
+* For each genre, compute mean valence and mean of features.
+* Visualize top 10 genres with highest average valence and lowest.
+
+```python
+genre_stats = df.groupby('genre')[num_cols].mean().sort_values('valence', ascending=False)
+genre_stats['valence'].head(10).plot(kind='bar')
+```
+
+### 6.5 Boxplots / violin plots by genre
+
+* Show distribution of valence across top N genres (`top_n = 8`) with violin plots to avoid clutter.
+
+### 6.6 Correlations per-genre (heatmap grid)
+
+* For the top 6-9 genres, compute correlation matrix vs valence and plot small multiples.
+
+### 6.7 Partial correlation (control for confounders)
+
+* Idea: check correlation between valence and loudness controlling for popularity and tempo.
+* Quick method: regress valence on confounders, get residuals, regress feature on confounders, correlate residuals.
+
+```python
+from sklearn.linear_model import LinearRegression
+import numpy as np
+controls = ['popularity','tempo','duration_ms']
+# drop nans
+sub = df.dropna(subset=['valence','loudness']+controls)
+lr1 = LinearRegression().fit(sub[controls], sub['valence'])
+res_val = sub['valence'] - lr1.predict(sub[controls])
+lr2 = LinearRegression().fit(sub[controls], sub['loudness'])
+res_feat = sub['loudness'] - lr2.predict(sub[controls])
+from scipy.stats import pearsonr
+pearsonr(res_val, res_feat)
+```
+
+Document results — don't just report p-values; report effect sizes, R², and explainability.
+
+---
+
+## 7) Modeling: can we *predict* valence from audio features? (`03_modeling_valence.ipynb`)
+
+**Goal:** baseline models to understand predictive strength of features.
+
+### 7.1 Prepare features & target
+
+* Features: audio-features listed earlier (exclude `key`/`mode` unless you one-hot them).
+* Scale numeric features using `StandardScaler` inside a pipeline.
+
+### 7.2 Baseline: Linear Regression + CV
+
+```python
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import cross_val_score
+features = ['danceability','energy','loudness','speechiness','acousticness','instrumentalness','liveness','tempo']
+X = df[features].fillna(0)
+y = df['valence']
+pipeline = Pipeline([('scaler', StandardScaler()), ('reg', RidgeCV(alphas=[0.1,1.0,10.0]))])
+cv_scores = cross_val_score(pipeline, X, y, cv=5, scoring='r2')
+cv_scores.mean()
+```
+
+* **Interpretation:** R² near 0.1 or lower is not unexpected; audio features alone will have limited explanatory power.
+
+### 7.3 Non-linear model: Random Forest
+
+* Train-test split, GridSearchCV for `n_estimators`, `max_depth`, check `feature_importances_`.
+
+### 7.4 Explainability
+
+* Use feature importances and/or SHAP values to show which features push valence up or down.
+* Show partial dependence plots for top features.
+
+### 7.5 Model evaluation
+
+* Report MAE, RMSE, R² on hold-out test set.
+
+---
+
+## 8) Build the Recommendation Engine (`src/recommend.py`)
+
+**Goal:** given a track (by `track_id` or `track_name + artist`), return top-N similar tracks using audio-features only.
+
+### 8.1 Feature set & preprocessing
+
+* Use numeric audio features (same as modeling). Fill NAs if any.
+* Fit a `StandardScaler` and transform features; save scaler with `joblib.dump()`.
+
+### 8.2 NearestNeighbors
+
+* Use sklearn's `NearestNeighbors(metric='euclidean')` for exact neighbors.
+* For faster / approximate on larger scale, use `annoy` (pip install `annoy`) or `faiss`.
+
+```python
+from sklearn.neighbors import NearestNeighbors
+import joblib
+X = df[features].values
+nbrs = NearestNeighbors(n_neighbors=11, algorithm='auto').fit(X)
+joblib.dump(nbrs, 'models/nn_euclidean.joblib')
+```
+
+### 8.3 Query function
+
+```python
+def find_similar(track_id, df, scaler, nn_model, top_n=10):
+    row = df.loc[df['track_id']==track_id]
+    vec = scaler.transform(row[features])
+    dists, idxs = nn_model.kneighbors(vec, n_neighbors=top_n+1)
+    # skip first (it's the same track)
+    neighbors = df.iloc[idxs[0][1:]].copy()
+    neighbors['distance'] = dists[0][1:]
+    return neighbors
+```
+
+### 8.4 Save index & fast lookups
+
+* Save features matrix and index array to disk or joblib.
+* Precompute for the sampled dataset used in Streamlit (avoid re-fitting on each request).
+
+---
+
+## 9) Visual helpers (in `src/viz.py`)
+
+* Provide functions:
+
+  * `plot_corr_heatmap(df, cols)`
+  * `scatter_with_regression(df, x, y, sample=20000)`
+  * `radar_chart_for_track(track_row, feature_list)` — implement with Plotly's `go.Scatterpolar`.
+
+**Radar snippet (Plotly)**
+
+```python
+import plotly.graph_objects as go
+def radar_for_features(name, values, features):
+    fig = go.Figure()
+    fig.add_trace(go.Scatterpolar(r=values, theta=features, fill='toself', name=name))
+    fig.update_layout(polar=dict(radialaxis=dict(visible=True)), showlegend=True)
+    return fig
+```
+
+---
+
+## 10) Streamlit app (`streamlit_app.py`) — skeleton & UI
+
+**Goal:** interactive front-end: pick a song → show analysis + recommendations.
+
+### 10.1 App layout
+
+* **Sidebar**: search/select track (selectbox or text input + search button), filters (genre, year range, minimum popularity), number of recommendations.
+* **Main area**:
+
+  1. Track metadata (name, artist, release_date, popularity)
+  2. Radar chart of audio features for the selected track
+  3. Similar tracks list (top N) with distances and small radar thumbnails
+  4. Global plots: correlation heatmap, valence distribution (with selected track highlighted)
+  5. Model summary / feature importance (optional toggle)
+
+### 10.2 Key streamlit techniques to use
+
+* Use `@st.cache_data` (or `@st.cache_resource` for models) to cache data loads and the NN index.
+* Keep heavy artifacts (NN index, scaled matrix) precomputed and loaded from disk.
+
+### 10.3 Minimal code skeleton
+
+```python
+import streamlit as st
+import pandas as pd
+import joblib
+from src.recommend import find_similar
+from src.viz import radar_for_features
+
+@st.cache_data
+def load_data():
+    return pd.read_parquet('data/processed/spotify_clean.parquet')
+
+@st.cache_resource
+def load_models():
+    scaler = joblib.load('models/scaler.joblib')
+    nn = joblib.load('models/nn_euclidean.joblib')
+    return scaler, nn
+
+st.title('Spotify Valence Explorer')
+df = load_data()
+scaler, nn = load_models()
+
+track = st.sidebar.selectbox('Choose a track', df['track_name'] + ' — ' + df['artist_name'])
+if st.sidebar.button('Analyze'):
+    # lookup track_id, show radar, show neighbors
+    row = df[df['track_name'] + ' — ' + df['artist_name'] == track].iloc[0]
+    features = ['danceability','energy','loudness','speechiness','acousticness','instrumentalness','liveness','valence','tempo']
+    fig = radar_for_features(row['track_name'], row[features].values, features)
+    st.plotly_chart(fig)
+    neighbors = find_similar(row['track_id'], df, scaler, nn, top_n=10)
+    st.table(neighbors[['track_name','artist_name','genre','distance']])
+```
+
+---
+
+## 11) Deployment (Streamlit Community Cloud — recommended)
+
+**Local test:**
+
+```bash
+streamlit run streamlit_app.py
+```
+
+**To deploy on Streamlit Cloud** (high-level steps):
+
+1. Push your repo to GitHub (public or private).
+2. Create a Streamlit Cloud account (sign in with GitHub).
+3. Click "New app" → connect repo → choose branch and `streamlit_app.py` as the main file.
+4. Add secrets in Streamlit Cloud if you are using API keys (not required if using local dataset only).
+5. Deploy — the app will start.
+
+**Important:** If your app is slow or times out on the free tier, precompute artifacts (parquet, nn index) and load them at startup — do not re-fit indices on each run.
+
+---
+
+## 12) Evaluation & documentation checklist (what to submit)
+
+* `notebooks/` — cleaned, well-commented notebooks used for analysis
+* `data/processed` — parquet of cleaned data (or a sample) and instructions on how to recreate
+* `src/` — modular functions (data_utils, recommend, viz, modeling)
+* `streamlit_app.py` — working app, with `requirements.txt` and `README.md` that explains how to run locally & deploy
+* `README.md` — includes dataset citation, license mention (Kaggle), and known limitations
+* A short **results.pdf** (2–3 pages) summarizing key findings and limitations (figures + numbers)
+
+---
+
+## 13) Extra analysis ideas (stretch)
+
+* Build a classifier that predicts whether a track is "high valence" vs "low valence" and show ROC, PR curves.
+* Time-series: examine how average valence for popular tracks has changed year-by-year.
+* Playlist-level analysis: if you can get playlists, examine playlist valence distributions.
+* Add a content-based hybrid recommender: combine audio-features + popularity weighting.
+
+---
+
+## 14) Common pitfalls & how to avoid them (again, I'm not sugarcoating)
+
+* **Pitfall:** Claiming a big causal story from correlations. **Fix:** Use careful language, run robust tests, and quantify explained variance.
+* **Pitfall:** Overfitting model to valence and then deploying the same dataset. **Fix:** Hold out a test set, use cross-validation, and report hold-out metrics.
+* **Pitfall:** Streamlit timeouts because you build indices on the fly. **Fix:** Precompute and save index artifacts.
+
+---
+
+## 15) Reproducible s
